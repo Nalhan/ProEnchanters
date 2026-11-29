@@ -4788,10 +4788,46 @@ function ProEnchantersCreateOptionsFrame()
 		ProEnchantersOptions["AllChannels"]["Services"] = self:GetChecked()
 	end)
 
+	-- Addon Relay Sources (uses the matching channel checkboxes above)
+	local AddonSourcesHeader = ScrollChild:CreateFontString(nil, "OVERLAY")
+	AddonSourcesHeader:SetFontObject(UIFontBasic)
+	AddonSourcesHeader:SetPoint("TOPLEFT", SayYellChannelsHeader, "TOPLEFT", 0, -45)
+	AddonSourcesHeader:SetText(DARKORANGE .. "Addon relay data sources (follows channel settings above)" .. ColorClose)
+
+	local addonSourceDefs = {
+		{ key = "botatools", label = "BotaTools Guild Trade" },
+		{ key = "layercake", label = "LayerCake" },
+	}
+	ProEnchantersSettingsFrame = ProEnchantersSettingsFrame or {}
+	ProEnchantersSettingsFrame.AddonSourceCheckboxes = ProEnchantersSettingsFrame.AddonSourceCheckboxes or {}
+	local prevAddonHeader = nil
+	for _, srcDef in ipairs(addonSourceDefs) do
+		local srcHeader = ScrollChild:CreateFontString(nil, "OVERLAY")
+		srcHeader:SetFontObject(UIFontBasic)
+		if prevAddonHeader then
+			srcHeader:SetPoint("LEFT", prevAddonHeader, "RIGHT", 25, 0)
+		else
+			srcHeader:SetPoint("TOPLEFT", AddonSourcesHeader, "TOPLEFT", 0, -16)
+		end
+		srcHeader:SetText(srcDef.label)
+
+		local srcCb = CreateFrame("CheckButton", nil, ScrollChild, "ChatConfigCheckButtonTemplate")
+		srcCb:SetPoint("TOP", srcHeader, "TOP", 0, -15)
+		srcCb:SetSize(24, 24)
+		srcCb:SetHitRectInsets(0, 0, 0, 0)
+		local isEnabled = not (ProEnchantersOptions.AddonChannels and ProEnchantersOptions.AddonChannels[srcDef.key] == false)
+		srcCb:SetChecked(isEnabled)
+		srcCb:SetScript("OnClick", function(self)
+			ProEnchantersOptions.AddonChannels = ProEnchantersOptions.AddonChannels or {}
+			ProEnchantersOptions.AddonChannels[srcDef.key] = self:GetChecked() and true or false
+		end)
+		ProEnchantersSettingsFrame.AddonSourceCheckboxes[srcDef.key] = srcCb
+		prevAddonHeader = srcHeader
+	end
 
 	local maxPartySizeHeader = ScrollChild:CreateFontString(nil, "OVERLAY")
 	maxPartySizeHeader:SetFontObject(UIFontBasic)
-	maxPartySizeHeader:SetPoint("TOPLEFT", SayYellChannelsHeader, "TOPLEFT", 0, -50)
+	maxPartySizeHeader:SetPoint("TOPLEFT", AddonSourcesHeader, "TOPLEFT", 0, -65)
 	maxPartySizeHeader:SetText("Party size limit to temporarily stop add-on invites?")
 
 	local maxPartySizeEditBoxBg = ScrollChild:CreateTexture(nil, "OVERLAY")
@@ -13970,6 +14006,10 @@ function ProEnchanters_OnChatEvent(self, event, ...)
 				author2 .. ": " .. channelName .. "/" .. channelNumber .. "/" .. channelNameWithNumber)
 		end
 
+		if event == "CHAT_MSG_CHANNEL" and PEAddonWasRelayed and PEAddonWasRelayed(author, msg) then
+			return
+		end
+
 		if ProEnchantersOptions.AllChannels["TradeChannel"] == true and string.find(channelName, localTradeChannel, 1, true) then
 			local msgtype = "invitemessage"
 			filtercheck, printout = PEfilterCheck(msg, author2)
@@ -15494,13 +15534,17 @@ ProEnchanters.frame:SetScript("OnEvent", function(self, event, ...)
 end)
 
 ----------------------------------------------------------------------
--- ADDON CHANNEL MONITORING (LayerCake etc.)
+-- ADDON CHANNEL MONITORING (LayerCake, BotaTools Guild Trade, etc.)
 -- Treats chat relayed by other addons like a normal channel: same
 -- PEfilterCheck / PEMsgCheck / trigger word loop / PEPotentialCustomerInvite.
 ----------------------------------------------------------------------
 
 -- Which sources are active. Add a name here once a matching entry exists below.
-PEAddonChannelsToWatch = { "layercake" }
+PEAddonChannelsToWatch = { "layercake", "botatools" }
+
+local function PEAddonIsPublic(value)
+	return not (issecretvalue and issecretvalue(value))
+end
 
 -- LayerCake line format, on the LCakerelay / LCakezone chat channels or as an addon whisper:
 --   LCR~layer~origin~channelKey~zone~text     (the whisper version starts with MSG~ instead)
@@ -15508,6 +15552,17 @@ local function PEParseLayerCake(payload)
 	if type(payload) ~= "string" then return nil end
 	local tag, _, origin, key, _, text = strsplit("~", payload, 6)
 	if (tag ~= "LCR" and tag ~= "MSG") or not origin or not key or not text or text == "" then
+		return nil
+	end
+	return text, origin, key
+end
+
+-- BotaTools guild trade relay format on addon prefix "BOTA_TRD1" (GUILD):
+--   T~channelKey~origin~zone~text
+local function PEParseBotaTools(payload)
+	if type(payload) ~= "string" then return nil end
+	local tag, key, origin, _, text = strsplit("~", payload, 5)
+	if tag ~= "T" or not key or key == "" or not origin or origin == "" or not text or text == "" then
 		return nil
 	end
 	return text, origin, key
@@ -15525,6 +15580,16 @@ PEAddonChannelSources = {
 			tradelocal = "TradeChannel",
 			general = "LocalCity",
 			localdefense = "LocalDefense",
+			services = "Services",
+		},
+	},
+	botatools = {
+		addonPrefix = "BOTA_TRD1",
+		distributions = { GUILD = true },              -- guild-only addon comms
+		parse = PEParseBotaTools,                      -- returns text, origin, channelKey
+		channelMap = {
+			trade = "TradeChannel",
+			tradelocal = "TradeChannel",
 			services = "Services",
 		},
 	},
@@ -15575,6 +15640,7 @@ end
 -- through a relay (same layer) or through two routes (channel + whisper) is skipped.
 local PE_SEEN_WINDOW = 30
 local PEAddonSeenLines = {}
+local PEAddonRelayedLines = {}
 
 local function PEAddonRecordSeen(author, text)
 	local now = GetTime()
@@ -15584,11 +15650,19 @@ local function PEAddonRecordSeen(author, text)
 	end
 end
 
-local function PEAddonWasSeen(author, text)
+local function PEAddonRecordRelayed(author, text)
+	local now = GetTime()
+	PEAddonRelayedLines[#PEAddonRelayedLines + 1] = { a = string.lower(author), t = PEAddonFlatten(text), time = now }
+	while PEAddonRelayedLines[1] and (now - PEAddonRelayedLines[1].time > PE_SEEN_WINDOW or #PEAddonRelayedLines > 300) do
+		table.remove(PEAddonRelayedLines, 1)
+	end
+end
+
+local function PEAddonListContains(list, author, text)
 	local a = string.lower(author)
 	local want = string.gsub(PEAddonFlatten(text), "%.%.%.$", "")  -- relays can be cut off with "..."
 	local now = GetTime()
-	for _, e in ipairs(PEAddonSeenLines) do
+	for _, e in ipairs(list) do
 		if e.a == a and now - e.time <= PE_SEEN_WINDOW then
 			local have = string.gsub(e.t, "%.%.%.$", "")
 			if have == want then return true end
@@ -15597,6 +15671,16 @@ local function PEAddonWasSeen(author, text)
 		end
 	end
 	return false
+end
+
+local function PEAddonWasSeen(author, text)
+	return PEAddonListContains(PEAddonSeenLines, author, text)
+end
+
+-- Used by native CHAT_MSG_CHANNEL so a relay arriving ahead of native chat never double-notifies
+function PEAddonWasRelayed(author, text)
+	if type(author) ~= "string" or type(text) ~= "string" then return false end
+	return PEAddonListContains(PEAddonRelayedLines, author, text)
 end
 
 -- A relaying player may not flood us: 20 lines per 10 seconds
@@ -15652,6 +15736,7 @@ local function PEProcessAddonChannelLine(sourceName, source, rawText, rawOrigin,
 	if msg == "" then return end
 	if PEAddonWasSeen(origin, msg) then return end
 	PEAddonRecordSeen(origin, msg)
+	PEAddonRecordRelayed(origin, msg)
 
 	local msgtype = "invitemessage"
 	local label = sourceName .. "/" .. tostring(key)
@@ -15742,9 +15827,11 @@ PEAddonChannelFrame:SetScript("OnEvent", function(self, event, ...)
 
 	if event == "CHAT_MSG_CHANNEL" then
 		local msg, author, _, channelString, _, _, _, _, baseName = ...
+		if not PEAddonIsPublic(msg) or not PEAddonIsPublic(author) then return end
 		if type(msg) ~= "string" or type(author) ~= "string" then return end
-		local chanName = string.lower((type(baseName) == "string" and baseName ~= "" and baseName)
-			or (type(channelString) == "string" and channelString) or "")
+		local safeBase = (PEAddonIsPublic(baseName) and type(baseName) == "string" and baseName ~= "") and baseName or nil
+		local safeChan = (PEAddonIsPublic(channelString) and type(channelString) == "string") and channelString or nil
+		local chanName = string.lower(safeBase or safeChan or "")
 		if chanName == "" then return end
 		local cleanAuthor = (string.gsub(author, "%-.*", ""))
 
@@ -15759,11 +15846,13 @@ PEAddonChannelFrame:SetScript("OnEvent", function(self, event, ...)
 		end
 
 	elseif event == "CHAT_MSG_ADDON" then
-		local prefix, payload, _, sender = ...
+		local prefix, payload, distribution, sender = ...
+		if not PEAddonIsPublic(prefix) or not PEAddonIsPublic(payload) or not PEAddonIsPublic(distribution) or not PEAddonIsPublic(sender) then return end
 		if type(prefix) ~= "string" or type(payload) ~= "string" then return end
 		for _, sourceName in ipairs(PEAddonChannelsToWatch) do
 			local source = PEAddonChannelSources[sourceName]
-			if source and source.addonPrefix == prefix and PEAddonSourceEnabled(sourceName) then
+			if source and source.addonPrefix == prefix and PEAddonSourceEnabled(sourceName)
+				and (not source.distributions or source.distributions[distribution]) then
 				local text, origin, key = source.parse(payload)
 				if text then
 					PEProcessAddonChannelLine(sourceName, source, text, origin, key, (string.gsub(tostring(sender), "%-.*", "")))
@@ -15773,8 +15862,24 @@ PEAddonChannelFrame:SetScript("OnEvent", function(self, event, ...)
 	end
 end)
 
+-- Allows companion addons (e.g. BotaTools local test) to feed a parsed line into the pipeline
+function PEInjectAddonChannelLine(sourceName, rawText, rawOrigin, key, relayer)
+	local source = PEAddonChannelSources[sourceName]
+	if not source or not PEAddonSourceEnabled(sourceName) then return false end
+	PEProcessAddonChannelLine(sourceName, source, rawText, rawOrigin, key, relayer)
+	return true
+end
+
 -- Flips a source on or off and saves the choice in ProEnchantersOptions.AddonChannels
 function PEToggleAddonChannel(sourceName)
+	if not sourceName or sourceName == "" then
+		local parts = {}
+		for _, name in ipairs(PEAddonChannelsToWatch) do
+			parts[#parts + 1] = name .. "=" .. (PEAddonSourceEnabled(name) and "ON" or "OFF")
+		end
+		print("|cFF800080ProEnchanters|r: addon channel sources: " .. table.concat(parts, ", ") .. " (use /peaddonchannel <name> to toggle)")
+		return
+	end
 	if not PEAddonChannelSources[sourceName] then
 		print("|cFF800080ProEnchanters|r: unknown addon channel source '" .. tostring(sourceName) .. "'")
 		return
@@ -15782,6 +15887,11 @@ function PEToggleAddonChannel(sourceName)
 	ProEnchantersOptions.AddonChannels = ProEnchantersOptions.AddonChannels or {}
 	local nowEnabled = not PEAddonSourceEnabled(sourceName)
 	ProEnchantersOptions.AddonChannels[sourceName] = nowEnabled
+	local cb = ProEnchantersSettingsFrame and ProEnchantersSettingsFrame.AddonSourceCheckboxes
+		and ProEnchantersSettingsFrame.AddonSourceCheckboxes[sourceName]
+	if cb then
+		cb:SetChecked(nowEnabled)
+	end
 	print("|cFF800080ProEnchanters|r: " .. sourceName .. " addon channel is now " .. (nowEnabled and "ON" or "OFF"))
 end
 
