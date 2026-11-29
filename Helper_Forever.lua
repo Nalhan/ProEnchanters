@@ -4462,11 +4462,11 @@ function PEAddToPopUpQueue(popupType,name,msg)
                 if popupType == "invite" then
                     local existingmsg = t.msg
                     if existingmsg == msg then
-                        print("Duplicate Popup avoided")
+                        --print("Duplicate Popup avoided")
                         return "duplicate"
                     end
                 else
-                    print("Duplicate Popup avoided")
+                    --print("Duplicate Popup avoided")
                     return "duplicate"
                 end
             end
